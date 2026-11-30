@@ -124,6 +124,17 @@ class ProbeController internal constructor(
     internal fun sessionRejected(shown: ProbeSession) { inertSession = shown }
     internal fun sessionGone(shown: ProbeSession) { if (inertSession === shown) inertSession = null }
 
+    /**
+     * An interruption (call state, audio mode, hidden or destroyed session) ends the run but keeps the
+     * session window on screen with its log lines; only its actions and focus go. The window counts as
+     * inert from here on, so the next stop, selection or start takes it down.
+     */
+    private fun detachSession() {
+        val previous = session ?: return
+        session = null
+        previous.detachForInterrupt()
+        inertSession = previous
+    }
     private fun dismissSession() {
         val previous = session
         session = null
@@ -544,7 +555,7 @@ class ProbeController internal constructor(
         val finishing = listOfNotNull(job, actionJob, ringingJob)
         finishing.forEach { it.cancel() }
         invalidateSessionRequest()
-        dismissSession()
+        detachSession()
         val start = SystemClock.elapsedRealtime()
         val wasListening = speech.isListening
         recognitionInterruptors.toList().forEach { it() }
@@ -559,6 +570,7 @@ class ProbeController internal constructor(
         integrations.stop()
         phones.stop(); modeListener?.let(audio.manager::removeOnModeChangedListener); modeListener = null
         stopMicrophone(reason)
+        dismissSession() // An explicit stop takes the session window down; a bare interrupt only detaches it.
         interrupt(reason)
     }
     companion object {

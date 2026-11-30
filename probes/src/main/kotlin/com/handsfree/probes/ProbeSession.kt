@@ -59,6 +59,8 @@ class ProbeSession(private val serviceContext: Context) : VoiceInteractionSessio
         clearSessionUi()
         hide()
     }
+    /** The run was interrupted: drop the actions and focus, keep the window and its log visible. */
+    internal fun detachForInterrupt() { clearSessionUi() }
     private fun clearSessionUi() {
         focusJob?.cancel()
         focusJob = null

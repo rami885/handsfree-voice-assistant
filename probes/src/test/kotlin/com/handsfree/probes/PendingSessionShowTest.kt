@@ -214,7 +214,41 @@ class PendingSessionShowTest : ProbeTest() {
         } finally { session.onDestroy(); service.destroy(); PendingSessionShows.reset() }
     }
 
-    @Test fun interruptionHidesAVisibleAcceptedSession() {
+    @Test fun interruptionKeepsTheSessionVisibleWithoutActionsUntilTheNextStopOrSwitch() {
+        val session = ProbeSession(app)
+        try {
+            PendingSessionShows.reset()
+            controller.select("T2")
+            PendingSessionShows.requests.addLast(controller.newSessionRequest("T2"))
+            val root = session.onCreateContentView()
+            assertTrue(PendingSessionShows.deliverNext(session))
+            assertTrue(PendingSessionShows.visible)
+            assertTrue(controller.sessionMatches(session))
+            assertTrue(buttons(root).any { it.text == "timer" })
+
+            controller.interrupt("audio_mode")
+
+            // The window and its log stay on screen; the run, its actions and the request are gone.
+            assertTrue(PendingSessionShows.visible)
+            assertEquals(0, PendingSessionShows.hides)
+            assertFalse(controller.hasPendingSessionRequest)
+            assertNull(controller.session)
+            assertFalse(controller.sessionMatches(session))
+            assertEquals(listOf("Stop"), buttons(root).map { it.text.toString() })
+            assertSame(session, controller.inertSession)
+            controller.launchFromSession("timer", session)
+            testScheduler.runCurrent()
+            assertTrue(controller.repo.lines.value.any { it.startsWith("T2 / session / hidden_action_rejected:") })
+
+            controller.select("T10")
+
+            assertFalse(PendingSessionShows.visible)
+            assertEquals(1, PendingSessionShows.hides)
+            assertNull(controller.inertSession)
+        } finally { session.onDestroy(); PendingSessionShows.reset() }
+    }
+
+    @Test fun explicitStopStillHidesAnAcceptedSession() {
         val session = ProbeSession(app)
         try {
             PendingSessionShows.reset()
@@ -222,15 +256,13 @@ class PendingSessionShowTest : ProbeTest() {
             PendingSessionShows.requests.addLast(controller.newSessionRequest("T2"))
             session.onCreateContentView()
             assertTrue(PendingSessionShows.deliverNext(session))
-            assertTrue(PendingSessionShows.visible)
-            assertTrue(controller.sessionMatches(session))
 
-            controller.interrupt("audio_mode")
+            controller.stop("user")
 
             assertFalse(PendingSessionShows.visible)
-            assertFalse(controller.hasPendingSessionRequest)
-            assertNull(controller.session)
             assertEquals(1, PendingSessionShows.hides)
+            assertNull(controller.session)
+            assertNull(controller.inertSession)
         } finally { session.onDestroy(); PendingSessionShows.reset() }
     }
 
