@@ -121,8 +121,13 @@ class AnswerGateIntegrationTest : ProbeTest() {
             val hides = SessionLaunchShadow.hides
             state(CALL_STATE_OFFHOOK)
             assertTrue(results().single(), results().single().endsWith("[PASS]"))
-            assertEquals(hides + 1, SessionLaunchShadow.hides)
+            // The answered call interrupts the run but leaves the session window and its log on screen.
+            assertEquals(hides, SessionLaunchShadow.hides)
             assertNull(controller.session)
+            assertNotNull(controller.inertSession)
+            controller.stop("user")
+            assertEquals(hides + 1, SessionLaunchShadow.hides)
+            assertNull(controller.inertSession)
         }
 
     @Test fun grantedFocusCannotPassWithoutOffhook() = focusedSession(AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {

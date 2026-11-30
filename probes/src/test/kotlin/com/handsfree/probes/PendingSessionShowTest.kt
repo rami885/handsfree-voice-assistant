@@ -113,6 +113,66 @@ class PendingSessionShowTest : ProbeTest() {
         } finally { session.onDestroy(); PendingSessionShows.reset() }
     }
 
+    @Test fun stopHidesAnInertSessionWhoseNewerRequestIsInvalidated() {
+        val session = ProbeSession(app)
+        try {
+            PendingSessionShows.reset()
+            controller.select("T2")
+            PendingSessionShows.requests.addLast(controller.newSessionRequest("T2"))
+            controller.select("T10")
+            PendingSessionShows.requests.addLast(controller.newSessionRequest("T10"))
+            session.onCreateContentView()
+            assertTrue(PendingSessionShows.deliverNext(session))
+            assertTrue(PendingSessionShows.visible)
+            assertSame(session, controller.inertSession)
+            assertTrue(controller.hasPendingSessionRequest)
+
+            controller.stop("user")
+            testScheduler.runCurrent()
+
+            assertFalse(PendingSessionShows.visible)
+            assertEquals(1, PendingSessionShows.hides)
+            assertNull(controller.session)
+            assertNull(controller.inertSession)
+            assertFalse(controller.hasPendingSessionRequest)
+        } finally { session.onDestroy(); PendingSessionShows.reset() }
+    }
+
+    @Test fun acceptedShowClearsTheInertMark() {
+        val session = ProbeSession(app)
+        try {
+            PendingSessionShows.reset()
+            controller.select("T2")
+            PendingSessionShows.requests.addLast(controller.newSessionRequest("T2"))
+            controller.select("T10")
+            PendingSessionShows.requests.addLast(controller.newSessionRequest("T10"))
+            session.onCreateContentView()
+            assertTrue(PendingSessionShows.deliverNext(session))
+            assertSame(session, controller.inertSession)
+            assertTrue(PendingSessionShows.deliverNext(session))
+            assertNull(controller.inertSession)
+            assertSame(session, controller.session)
+        } finally { session.onDestroy(); PendingSessionShows.reset() }
+    }
+
+    @Test fun systemInvocationReusesTheRequestTheAppIsWaitingFor() {
+        val session = ProbeSession(app)
+        try {
+            PendingSessionShows.reset()
+            controller.select("T7")
+            val pending = controller.newSessionRequest("T7")
+            assertTrue(controller.hasPendingSessionRequest)
+            session.onCreateContentView()
+            session.onPrepareShow(null, 0)
+            session.onShow(null, 0)
+            assertSame(session, controller.session)
+            assertEquals("T7", session.experimentId)
+            assertEquals(pending.getLong("session_generation"), session.requestGeneration)
+            assertFalse(controller.hasPendingSessionRequest) // Completed, not cancelled and replaced.
+            assertFalse(controller.repo.lines.value.any { " / session / stale_show_rejected:" in it })
+        } finally { session.onDestroy(); PendingSessionShows.reset() }
+    }
+
     @Test fun failedNewerShowHidesALateStaleSession() = failedNewerRequest("show_failed")
 
     @Test fun assistantNotReadyHidesALateStaleSession() = failedNewerRequest("assistant_not_ready")
@@ -154,7 +214,41 @@ class PendingSessionShowTest : ProbeTest() {
         } finally { session.onDestroy(); service.destroy(); PendingSessionShows.reset() }
     }
 
-    @Test fun interruptionHidesAVisibleAcceptedSession() {
+    @Test fun interruptionKeepsTheSessionVisibleWithoutActionsUntilTheNextStopOrSwitch() {
+        val session = ProbeSession(app)
+        try {
+            PendingSessionShows.reset()
+            controller.select("T2")
+            PendingSessionShows.requests.addLast(controller.newSessionRequest("T2"))
+            val root = session.onCreateContentView()
+            assertTrue(PendingSessionShows.deliverNext(session))
+            assertTrue(PendingSessionShows.visible)
+            assertTrue(controller.sessionMatches(session))
+            assertTrue(buttons(root).any { it.text == "timer" })
+
+            controller.interrupt("audio_mode")
+
+            // The window and its log stay on screen; the run, its actions and the request are gone.
+            assertTrue(PendingSessionShows.visible)
+            assertEquals(0, PendingSessionShows.hides)
+            assertFalse(controller.hasPendingSessionRequest)
+            assertNull(controller.session)
+            assertFalse(controller.sessionMatches(session))
+            assertEquals(listOf("Stop"), buttons(root).map { it.text.toString() })
+            assertSame(session, controller.inertSession)
+            controller.launchFromSession("timer", session)
+            testScheduler.runCurrent()
+            assertTrue(controller.repo.lines.value.any { it.startsWith("T2 / session / hidden_action_rejected:") })
+
+            controller.select("T10")
+
+            assertFalse(PendingSessionShows.visible)
+            assertEquals(1, PendingSessionShows.hides)
+            assertNull(controller.inertSession)
+        } finally { session.onDestroy(); PendingSessionShows.reset() }
+    }
+
+    @Test fun explicitStopStillHidesAnAcceptedSession() {
         val session = ProbeSession(app)
         try {
             PendingSessionShows.reset()
@@ -162,15 +256,13 @@ class PendingSessionShowTest : ProbeTest() {
             PendingSessionShows.requests.addLast(controller.newSessionRequest("T2"))
             session.onCreateContentView()
             assertTrue(PendingSessionShows.deliverNext(session))
-            assertTrue(PendingSessionShows.visible)
-            assertTrue(controller.sessionMatches(session))
 
-            controller.interrupt("audio_mode")
+            controller.stop("user")
 
             assertFalse(PendingSessionShows.visible)
-            assertFalse(controller.hasPendingSessionRequest)
-            assertNull(controller.session)
             assertEquals(1, PendingSessionShows.hides)
+            assertNull(controller.session)
+            assertNull(controller.inertSession)
         } finally { session.onDestroy(); PendingSessionShows.reset() }
     }
 

@@ -29,7 +29,9 @@ open class ProbeActivity : Activity() {
         super.onCreate(savedInstanceState)
         pendingSettings = savedInstanceState?.getString("pending_settings")
         pendingSettingsExperiment = savedInstanceState?.getString("pending_settings_experiment")
-        show(if (savedInstanceState != null) savedInstanceState.getString("screen") else intent.getStringExtra("experiment"))
+        // A restored screen re-applies the selection without recording a second user selection.
+        show(if (savedInstanceState != null) savedInstanceState.getString("screen") else intent.getStringExtra("experiment"),
+            fromUser = savedInstanceState == null)
     }
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
@@ -44,12 +46,15 @@ open class ProbeActivity : Activity() {
     private fun field(hint: String, value: String = ""): EditText = EditText(this).also {
         it.hint = hint; it.setText(value); body.addView(it)
     }
-    fun show(id: String?) {
+    fun show(id: String?, fromUser: Boolean = true) {
         lineJob?.cancel()
         val experiment = id?.let(Experiments::find)
         screen = experiment?.id
         updateBackCallback(experiment != null)
-        if (experiment != null) controller.select(experiment.id)
+        // Opening another experiment's screen while one is armed or running only views it. The
+        // running experiment keeps the selection until the user stops it here or presses Start.
+        val running = controller.currentId.takeIf { experiment != null && it != experiment.id && controller.hasActiveExperiment() }
+        if (experiment != null && running == null) controller.select(experiment.id, fromUser)
         body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 16, 16, 16) }
         setContentView(ScrollView(this).apply { addView(body) })
         if (experiment == null) {
@@ -64,6 +69,10 @@ open class ProbeActivity : Activity() {
             return
         }
         button("← Back to experiments") { show(null) }
+        if (running != null) {
+            label("$running is still running. This screen is read-only until it is stopped; Start also stops it.")
+            button("Stop $running and select ${experiment.id}", "switch") { controller.select(experiment.id); show(experiment.id, fromUser = false) }
+        }
         label("${experiment.id}: ${experiment.title}")
         label(experiment.steps)
         val consents = (experiment.required + experiment.optional).distinct().filter { it != android.Manifest.permission.POST_NOTIFICATIONS || android.os.Build.VERSION.SDK_INT >= 33 }.associateWith { permission ->

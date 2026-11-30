@@ -50,6 +50,10 @@ class ProbeController internal constructor(
             microphoneRequestedFor = null
         }
     }
+    /** A start the service refused (a capture is already running) must not keep the experiment "active". */
+    internal fun microphoneRequestRejected(id: String) {
+        if (microphoneRequestedFor == id) microphoneRequestedFor = null
+    }
     private fun stopMicrophone(reason: String) {
         microphoneRequestedFor = null
         microphoneMeasurement?.stop(reason)
@@ -110,14 +114,35 @@ class ProbeController internal constructor(
         sessionReady?.cancel()
         sessionReady = null
     }
-    private fun hasActiveExperiment(): Boolean = job?.isActive == true || actionJob?.isActive == true ||
+    internal fun hasActiveExperiment(): Boolean = job?.isActive == true || actionJob?.isActive == true ||
         ringingJob?.isActive == true || ringingArmed || session != null || microphoneRequestedFor != null ||
         microphoneMeasurement != null || modeListener != null || phones.isMonitoring || integrations.isArmed
 
+    /** A shown session whose request was rejected but stayed visible for a newer pending request. */
+    internal var inertSession: ProbeSession? = null
+        private set
+    internal fun sessionRejected(shown: ProbeSession) { inertSession = shown }
+    internal fun sessionGone(shown: ProbeSession) { if (inertSession === shown) inertSession = null }
+
+    /**
+     * An interruption (call state, audio mode, hidden or destroyed session) ends the run but keeps the
+     * session window on screen with its log lines; only its actions and focus go. The window counts as
+     * inert from here on, so the next stop, selection or start takes it down.
+     */
+    private fun detachSession() {
+        val previous = session ?: return
+        session = null
+        previous.detachForInterrupt()
+        inertSession = previous
+    }
     private fun dismissSession() {
         val previous = session
         session = null
         previous?.dismissForScreenChange()
+        // The request an inert window was waiting for is gone with this dismissal; do not leave the window behind.
+        val inert = inertSession
+        inertSession = null
+        if (inert != null && inert !== previous) inert.dismissForScreenChange()
     }
     init {
         audio.manager.addOnModeChangedListener(context.mainExecutor) { mode ->
@@ -144,9 +169,14 @@ class ProbeController internal constructor(
         speech.experimentChanged(id)
         ProbeNotificationListener.current?.refreshVisibleNotifications()
     }
-    fun select(id: String) {
+    /**
+     * [fromUser] is false when an Activity re-renders a screen it already showed (rotation, process
+     * restore): the selection is re-applied but no second "selected" event is recorded.
+     */
+    fun select(id: String, fromUser: Boolean = true) {
         requireNotNull(Experiments.find(id)) { "Unknown experiment: $id" }
-        if (currentId != id) {
+        val changed = currentId != id
+        if (changed) {
             // Stop while currentId still belongs to the old experiment, including exports.
             if (hasActiveExperiment()) stop("screen_changed")
             invalidateSessionRequest()
@@ -154,7 +184,7 @@ class ProbeController internal constructor(
             config = ProbeConfig()
         }
         changeExperiment(id)
-        repo.emit(id, "screen", "selected")
+        if (fromUser || changed) repo.emit(id, "screen", "selected")
     }
     fun start(id: String, options: ProbeConfig) {
         if (hasActiveExperiment()) stop("new_experiment")
@@ -230,6 +260,7 @@ class ProbeController internal constructor(
         }
         actionJob?.cancel()
         shown.bindExperiment(id, generation)
+        sessionGone(shown)
         session = shown
         if (expectedSessionId == id) sessionReady?.complete(shown)
         repo.emit(id, "session", "shown", "screenInteractive=${context.getSystemService(PowerManager::class.java).isInteractive}")
@@ -276,6 +307,18 @@ class ProbeController internal constructor(
         expectedSessionId = id
         sessionReady = CompletableDeferred()
         return Bundle().apply { putString("experiment", id); putLong("session_generation", sessionGeneration) }
+    }
+    /**
+     * The request a system invocation (assist gesture, headset button) shows under. A request the app
+     * is already awaiting for the selected experiment is reused, so the waiting run completes instead
+     * of being cancelled by a fresh generation.
+     */
+    internal fun systemSessionRequest(): Bundle {
+        val pending = expectedSessionId
+        if (pending != null && hasPendingSessionRequest) {
+            return Bundle().apply { putString("experiment", pending); putLong("session_generation", sessionGeneration) }
+        }
+        return newSessionRequest(currentId)
     }
     internal fun sessionMatches(shown: ProbeSession): Boolean = session === shown &&
         shown.experimentId == currentId && shown.experimentId == expectedSessionId &&
@@ -512,7 +555,7 @@ class ProbeController internal constructor(
         val finishing = listOfNotNull(job, actionJob, ringingJob)
         finishing.forEach { it.cancel() }
         invalidateSessionRequest()
-        dismissSession()
+        detachSession()
         val start = SystemClock.elapsedRealtime()
         val wasListening = speech.isListening
         recognitionInterruptors.toList().forEach { it() }
@@ -527,6 +570,7 @@ class ProbeController internal constructor(
         integrations.stop()
         phones.stop(); modeListener?.let(audio.manager::removeOnModeChangedListener); modeListener = null
         stopMicrophone(reason)
+        dismissSession() // An explicit stop takes the session window down; a bare interrupt only detaches it.
         interrupt(reason)
     }
     companion object {

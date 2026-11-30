@@ -55,6 +55,26 @@ class MicrophoneMeasurementLifecycleTest : ProbeTest() {
             it.getString("event") == "auto_export" && "reason=microphone_destroyed;" in it.getString("value") })
     }
 
+    @Test fun secondStartWhileCapturingReleasesTheRequestMark() = runOnTestDispatcher {
+        shadowOf(app).grantPermissions(RECORD_AUDIO)
+        controller.setConsent(RECORD_AUDIO, true)
+        val service = Robolectric.buildService(MicrophoneService::class.java).create()
+        try {
+            controller.startMicrophone("T3")
+            service.get().onStartCommand(checkNotNull(shadowOf(app).nextStartedService), 0, 1)
+            testScheduler.runCurrent() // The PCM worker is now active.
+            assertNotNull(controller.microphoneMeasurement)
+            controller.startMicrophone("T8")
+            service.get().onStartCommand(checkNotNull(shadowOf(app).nextStartedService), 0, 2)
+            assertTrue(controller.repo.lines.value.any { it.startsWith("T8 / fgs / already_running: T3") })
+            assertTrue(controller.hasActiveExperiment()) // The T3 capture itself still counts.
+            service.destroy()
+            testScheduler.advanceUntilIdle()
+            assertNull(controller.microphoneMeasurement)
+            assertFalse(controller.hasActiveExperiment()) // No stale "T8 requested" mark survives.
+        } finally { runCatching { service.destroy() } }
+    }
+
     @Test fun serviceKilledBeforeWorkerStartsStillRecordsExactlyOneEnd() {
         shadowOf(app).grantPermissions(RECORD_AUDIO)
         controller.setConsent(RECORD_AUDIO, true)
