@@ -22,10 +22,15 @@ class MicrophoneService : Service() {
     @Volatile private var record: AudioRecord? = null
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (captureJob?.isActive == true) return START_NOT_STICKY
         val id = intent?.getStringExtra("experiment") ?: "T3"
-        experimentId = id
         val controller = (application as ProbesApp).controller
+        if (captureJob?.isActive == true) {
+            // The controller marked this id as requested before starting us; release that mark.
+            controller.microphoneRequestRejected(id)
+            controller.repo.emit(id, "fgs", "already_running", experimentId ?: "unknown", "DENIED")
+            return START_NOT_STICKY
+        }
+        experimentId = id
         if (checkSelfPermission(RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED || RECORD_AUDIO !in controller.consents) {
             controller.microphoneFinished(id, null)
             controller.repo.emit(id, "pcm", "permission_or_consent_denied", outcome = "PERMISSION_DENIED"); controller.exports.automatically("microphone_denied", id); stopSelf(); return START_NOT_STICKY

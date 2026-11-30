@@ -75,6 +75,7 @@ class ProbeSession(private val serviceContext: Context) : VoiceInteractionSessio
         if (controller.session === this) controller.session = null
         // hide() also removes pending MSG_SHOW, including a newer valid request.
         if (!controller.hasPendingSessionRequest) hide()
+        else controller.sessionRejected(this) // The controller hides this window if that request is invalidated.
     }
     private fun refreshActions(id: String) {
         val buttons = actions ?: return
@@ -102,7 +103,7 @@ class ProbeSession(private val serviceContext: Context) : VoiceInteractionSessio
         // System invocations have no app token. Snapshot selection in this session's
         // local prepare callback; mutations to the service's remote Bundle do not return.
         preparedRequest = if (args?.containsKey("session_generation") == true || args?.containsKey("experiment") == true)
-            Bundle(args) else controller.newSessionRequest(controller.currentId)
+            Bundle(args) else controller.systemSessionRequest()
     }
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
@@ -142,9 +143,10 @@ class ProbeSession(private val serviceContext: Context) : VoiceInteractionSessio
         controller.repo.emit(id, "focus", "request_result", if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) "GRANTED" else "FAILED")
         scope.launch { delay(1_500); manager.abandonAudioFocusRequest(request); if (focus === request) focus = null }
     }
-    override fun onHide() { focusJob?.cancel(); focus?.let(serviceContext.getSystemService(AudioManager::class.java)::abandonAudioFocusRequest); focus = null; if (controller.session === this) { controller.session = null; controller.interrupt("session_hidden") }; super.onHide() }
+    override fun onHide() { focusJob?.cancel(); focus?.let(serviceContext.getSystemService(AudioManager::class.java)::abandonAudioFocusRequest); focus = null; controller.sessionGone(this); if (controller.session === this) { controller.session = null; controller.interrupt("session_hidden") }; super.onHide() }
     override fun onDestroy() {
         focus?.let(serviceContext.getSystemService(AudioManager::class.java)::abandonAudioFocusRequest)
+        controller.sessionGone(this)
         if (controller.session === this) { controller.session = null; controller.interrupt("session_destroyed") }
         scope.cancel(); super.onDestroy()
     }

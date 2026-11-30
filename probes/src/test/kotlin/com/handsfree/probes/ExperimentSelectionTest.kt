@@ -98,6 +98,51 @@ class ExperimentSelectionTest : ProbeTest() {
         } finally { service.destroy() }
     }
 
+    @Test fun recreatedScreenDoesNotRecordASecondSelection() {
+        val activity = Robolectric.buildActivity(ProbeActivity::class.java).setup()
+        try {
+            activity.get().show("T7")
+            activity.recreate()
+            activity.recreate()
+            assertEquals("T7", controller.currentId)
+            assertEquals(1, controller.repo.lines.value.count { it.startsWith("T7 / screen / selected") })
+        } finally { activity.pause().stop().destroy() }
+    }
+
+    @Test fun viewingAnotherScreenDoesNotStopAnArmedRunUntilTheUserSwitches() = runOnTestDispatcher {
+        shadowOf(app).grantPermissions(RECORD_AUDIO)
+        controller.setConsent(RECORD_AUDIO, true)
+        val activity = Robolectric.buildActivity(ProbeActivity::class.java).setup()
+        try {
+            activity.get().show("T3")
+            controller.start("T3", ProbeConfig())
+            testScheduler.runCurrent() // Suspend the run in the five-second pre-capture window.
+            activity.get().show("T7")
+            testScheduler.runCurrent()
+            assertEquals("T3", controller.currentId)
+            assertTrue(controller.hasActiveExperiment())
+            assertFalse(controller.repo.lines.value.any { " / interruption / " in it })
+            assertFalse(controller.repo.lines.value.any { it.startsWith("T7 / screen / selected") })
+            val decor = activity.get().window.decorView
+            assertTrue(buttons(decor).any { it.text == "← Back to experiments" })
+            val switch = buttons(decor).single { it.tag == "switch" }
+            assertEquals("Stop T3 and select T7", switch.text.toString())
+            switch.performClick()
+            testScheduler.advanceUntilIdle()
+            assertEquals("T7", controller.currentId)
+            assertFalse(controller.hasActiveExperiment())
+            assertTrue(controller.repo.lines.value.any { it.startsWith("T3 / interruption / ") && "reason=screen_changed;" in it })
+            assertEquals(1, controller.repo.lines.value.count { it.startsWith("T7 / screen / selected") })
+            assertFalse(buttons(activity.get().window.decorView).any { it.tag == "switch" })
+        } finally { activity.pause().stop().destroy() }
+    }
+
+    private fun buttons(view: android.view.View): List<android.widget.Button> = when (view) {
+        is android.widget.Button -> listOf(view)
+        is android.view.ViewGroup -> (0 until view.childCount).flatMap { buttons(view.getChildAt(it)) }
+        else -> emptyList()
+    }
+
     @Test fun returningToListKeepsSelectionAndSameScreenKeepsRun() {
         val activity = Robolectric.buildActivity(ProbeActivity::class.java).setup()
         try {
