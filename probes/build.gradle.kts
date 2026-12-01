@@ -15,6 +15,20 @@ android {
         versionName = "0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
+    // Stable pilot signing key for sideloaded test builds (CI only, from repository secrets).
+    // Without PILOT_KEYSTORE_FILE (local builds, fork PRs) the default debug key is used.
+    val pilotKeystore = providers.environmentVariable("PILOT_KEYSTORE_FILE").orNull
+    if (pilotKeystore != null) {
+        val pilotPassword = providers.environmentVariable("PILOT_KEYSTORE_PASSWORD").get()
+        signingConfigs.create("pilot") {
+            storeFile = file(pilotKeystore)
+            storeType = "pkcs12"
+            storePassword = pilotPassword
+            keyAlias = "mova-pilot"
+            keyPassword = pilotPassword
+        }
+        buildTypes.getByName("debug").signingConfig = signingConfigs.getByName("pilot")
+    }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     testOptions.unitTests.isIncludeAndroidResources = true
     lint { abortOnError = true }

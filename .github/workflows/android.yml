@@ -18,7 +18,27 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
       - uses: gradle/actions/setup-gradle@v4
+      - name: Prepare pilot signing key
+        env:
+          PILOT_KEYSTORE_B64: ${{ secrets.PILOT_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$PILOT_KEYSTORE_B64" ]; then
+            printf '%s' "$PILOT_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/mova-pilot.p12"
+            echo "PILOT_KEYSTORE_FILE=$RUNNER_TEMP/mova-pilot.p12" >> "$GITHUB_ENV"
+          else
+            echo "No pilot key secret; using the default debug key."
+          fi
       - run: ./gradlew build test lint assembleAndroidTest :core:guard:koverVerify :core:guard:koverXmlReport
+        env:
+          PILOT_KEYSTORE_PASSWORD: ${{ secrets.PILOT_KEYSTORE_PASSWORD }}
+      - name: Print APK signing certificate
+        run: |
+          for apk in probes/build/outputs/apk/debug/*.apk; do
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk" | grep -E 'Signer #1 certificate (DN|SHA-256)'
+          done
+      - name: Remove pilot signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/mova-pilot.p12"
       - uses: actions/upload-artifact@v4
         with:
           name: probes-apk
