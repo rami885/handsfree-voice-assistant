@@ -148,10 +148,10 @@ class AutoExportTest : ProbeTest() {
         assertTrue(downloads.exportedEvents().any { it.getString("event") == "api_33_required" })
     }
 
-    @Test fun stopCancelInterruptAndRevocationExportAfterCancellationFinalizers() {
-        for (reason in listOf("user", "cancel", "call_state", "consent_revoked")) {
+    @Test fun stopCancelAndRevocationExportAfterCancellationFinalizers() {
+        for (reason in listOf("user", "cancel", "consent_revoked")) {
             controller.repo.emit("T12", "test", "before_$reason")
-            if (reason == "call_state") controller.interrupt(reason) else controller.stop(reason)
+            controller.stop(reason)
             awaitEvent("auto_export", "interrupt:$reason")
             assertTrue(downloads.exportedEvents().any { it.getString("event") == "before_$reason" })
         }

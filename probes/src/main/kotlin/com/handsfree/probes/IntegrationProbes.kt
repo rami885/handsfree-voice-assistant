@@ -14,7 +14,7 @@ import kotlinx.coroutines.*
 import org.json.JSONObject
 import java.util.Locale
 
-class IntegrationProbes(private val context: Context, private val repo: ProbeRepository, private val consents: ProbeConsentStore, private val configuration: () -> ProbeConfig) {
+class IntegrationProbes(private val context: Context, private val repo: ProbeRepository, private val consents: ProbeConsentStore, private val recordingAllowed: () -> Boolean = { true }, private val configuration: () -> ProbeConfig) {
     companion object {
         const val MEDIA_SEARCH_WINDOW_MS = 4_000L
         internal fun matchesQuery(query: String, title: String): Boolean {
@@ -31,7 +31,7 @@ class IntegrationProbes(private val context: Context, private val repo: ProbeRep
     private fun notificationAllowed(): Boolean = ProbeNotificationListener.ACCESS in consents &&
         context.getSystemService(NotificationManager::class.java).isNotificationListenerAccessGranted(ComponentName(context, ProbeNotificationListener::class.java))
     fun whatsapp(kind: String? = null) {
-        if (kind != null && !whatsappArmed) { repo.emit("T5", "notification", "start_required", outcome = "DENIED"); return }
+        if (kind != null && (!recordingAllowed() || !whatsappArmed)) { repo.emit("T5", "notification", "start_required", outcome = "DENIED"); return }
         if (!notificationAllowed()) { repo.emit("T5", "notification", "access_or_consent_missing", outcome = "PERMISSION_DENIED"); return }
         val listener = ProbeNotificationListener.current
         if (listener == null) { repo.emit("T5", "notification", "listener_not_connected", outcome = "UNSUPPORTED"); return }
@@ -189,7 +189,7 @@ class IntegrationProbes(private val context: Context, private val repo: ProbeRep
         }
     }
     fun button(intent: Intent, source: String = "receiver") {
-        if (!buttonsArmed) return
+        if (!recordingAllowed() || !buttonsArmed) return
         val key = intent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT) ?: return
         repo.emit("T11", "buttons", "key", "source=$source;code=${key.keyCode};action=${key.action};repeat=${key.repeatCount};long=${key.isLongPress};duration=${key.eventTime - key.downTime};captureSession=${configuration().captureButtons}")
     }

@@ -49,6 +49,7 @@ class ProbeController internal constructor(
         } else if (capture == null && microphoneMeasurement == null && microphoneRequestedFor == id) {
             microphoneRequestedFor = null
         }
+        scope.launch { releaseMonitoring() } // Called from the capture worker; phone callbacks belong to main.
     }
     /** A start the service refused (a capture is already running) must not keep the experiment "active". */
     internal fun microphoneRequestRejected(id: String) {
@@ -60,13 +61,14 @@ class ProbeController internal constructor(
         context.stopService(Intent(context, MicrophoneService::class.java))
     }
     internal fun screenOff() {
+        val recording = recordingAllowed()
         microphoneMeasurement?.screenOff()
-        if (currentId == "T3" && config.screenOffMeasurement) {
+        if (recording && currentId == "T3" && config.screenOffMeasurement) {
             repo.emit("T3", "pcm", "screen_off", JSONObject().put("elapsedMs", microphoneMeasurement?.elapsed() ?: JSONObject.NULL).toString())
             return
         }
         stopMicrophone("screen_off")
-        interrupt("screen_off")
+        interrupt("screen_off", recording)
     }
     private val recognitionInterruptors = mutableSetOf<() -> Unit>()
     internal fun registerRecognitionInterruptor(stop: () -> Unit) { recognitionInterruptors += stop }
@@ -97,8 +99,8 @@ class ProbeController internal constructor(
         repo.emit("T1b", "answer", "result", fields.toString(), if (success) "PASS" else "FAIL")
         exports.automatically("answer_result", "T1b")
     }
-    val phones = PhoneMonitor(context, repo, { interrupt("call_state") }, answerMeasurement::stateChanged)
-    val integrations = IntegrationProbes(context, repo, consents) { config }
+    val phones = PhoneMonitor(context, repo, { interrupt("call_state") }, answerMeasurement::stateChanged) { recordingAllowed() }
+    val integrations = IntegrationProbes(context, repo, consents, { recordingAllowed() }) { config }
     val speech = SpeechEngine(context, repo) { phones.safeToListen() }
     private var modeListener: AudioManager.OnModeChangedListener? = null
     private var permissionSnapshot: Map<String, Boolean>? = null
@@ -114,9 +116,36 @@ class ProbeController internal constructor(
         sessionReady?.cancel()
         sessionReady = null
     }
-    internal fun hasActiveExperiment(): Boolean = job?.isActive == true || actionJob?.isActive == true ||
+    internal fun hasActiveExperiment(): Boolean = hasRunningExperiment() || phones.isMonitoring
+    /** Phone monitoring only serves a run, so it does not count as one: a leftover monitor must not justify recording. */
+    private fun hasRunningExperiment(): Boolean = job?.isActive == true || actionJob?.isActive == true ||
         ringingJob?.isActive == true || ringingArmed || session != null || microphoneRequestedFor != null ||
-        microphoneMeasurement != null || modeListener != null || phones.isMonitoring || integrations.isArmed
+        microphoneMeasurement != null || modeListener != null || integrations.isArmed
+    private fun releaseMonitoring() { if (!hasRunningExperiment()) phones.stop() }
+
+    private val runLimitHandler = Handler(Looper.getMainLooper())
+    private val runLimit = Runnable { expireRun(onTimer = true) }
+    private var runDeadline: Long? = null
+    private fun armRunLimit() {
+        disarmRunLimit()
+        runDeadline = SystemClock.elapsedRealtime() + RUN_LIMIT_MS
+        runLimitHandler.postDelayed(runLimit, RUN_LIMIT_MS)
+    }
+    private fun disarmRunLimit() { runLimitHandler.removeCallbacks(runLimit); runDeadline = null }
+    /**
+     * Ends a run left armed past its limit. Timers do not advance in deep sleep, so an overdue run is
+     * usually found by the very call that woke the phone: end it without a row that would time that call.
+     * Returns whether the limit was reached.
+     */
+    private fun expireRun(onTimer: Boolean = false): Boolean {
+        val overdue = SystemClock.elapsedRealtime() - (runDeadline ?: return false)
+        if (overdue < 0) return false
+        disarmRunLimit()
+        if (hasActiveExperiment()) stop("run_limit", record = onTimer && overdue <= RUN_LIMIT_GRACE_MS)
+        return true
+    }
+    /** Call, screen and notification events may be recorded only while an experiment is running. */
+    internal fun recordingAllowed(): Boolean = !expireRun() && hasRunningExperiment()
 
     /** A shown session whose request was rejected but stayed visible for a newer pending request. */
     internal var inertSession: ProbeSession? = null
@@ -194,6 +223,7 @@ class ProbeController internal constructor(
         changeExperiment(id)
         repo.emit(id, "start", "requested", repo.deviceInfo())
         if (id == "T1a") RecognizerState.record(context, repo)
+        armRunLimit()
         val experiment = Experiments.find(id) ?: run { exports.automatically("unknown_experiment", id); return }
         if (id == "T13" && Build.VERSION.SDK_INT < 33) { repo.emit(id, "start", "api_33_required", outcome = "UNSUPPORTED"); exports.automatically("run_end", id); return }
         val required = experiment.required.filter { it != POST_NOTIFICATIONS || Build.VERSION.SDK_INT >= 33 }
@@ -223,8 +253,9 @@ class ProbeController internal constructor(
             } catch (cancelled: CancellationException) { repo.emit(id, "run", "cancelled", outcome = "CANCELLED"); throw cancelled }
             catch (error: Exception) { repo.emit(id, "run", "platform_failure", error.javaClass.simpleName, "UNSUPPORTED") }
             finally { exports.automatically("run_end", id, listOf(currentCoroutineContext().job)) }
-        }
+        }.also(::releaseMonitoringAfter)
     }
+    private fun releaseMonitoringAfter(finished: Job) { finished.invokeOnCompletion { scope.launch { releaseMonitoring() } } }
     private fun permissionGranted(permission: String): Boolean = if (permission == ProbeNotificationListener.ACCESS) {
         context.getSystemService(android.app.NotificationManager::class.java).isNotificationListenerAccessGranted(ComponentName(context, ProbeNotificationListener::class.java))
     } else context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
@@ -243,9 +274,18 @@ class ProbeController internal constructor(
         withTimeoutOrNull(2_000) { phones.states.first { it.values.all { state -> state != null } } }
     }
     private fun startModeAndLegacy() {
-        val listener = AudioManager.OnModeChangedListener { mode ->
+        var answered = false
+        lateinit var listener: AudioManager.OnModeChangedListener
+        listener = AudioManager.OnModeChangedListener { mode ->
+            if (!recordingAllowed()) return@OnModeChangedListener
             if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_IN_COMMUNICATION) interrupt("audio_mode")
             repo.emit("T1c", "audio_mode", "changed", mode.toString())
+            if (mode == AudioManager.MODE_IN_CALL) answered = true
+            // The measured call is over; stay long enough for the phone-state callbacks, then release.
+            if (answered && mode == AudioManager.MODE_NORMAL) scope.launch {
+                delay(CALL_END_GRACE_MS)
+                if (modeListener === listener && audio.manager.mode == AudioManager.MODE_NORMAL) stop("call_ended")
+            }
         }
         modeListener = listener
         audio.manager.addOnModeChangedListener(context.mainExecutor, listener)
@@ -258,6 +298,8 @@ class ProbeController internal constructor(
             repo.emit(id, "session", "stale_show_rejected", outcome = "CANCELLED")
             return false
         }
+        // A session opened by the assist gesture has no start(); one inside a run must not extend its limit.
+        if (!hasRunningExperiment()) armRunLimit()
         actionJob?.cancel()
         shown.bindExperiment(id, generation)
         sessionGone(shown)
@@ -297,7 +339,7 @@ class ProbeController internal constructor(
                 } catch (cancelled: CancellationException) { repo.emit(id, "session_voice", "cancelled", outcome = "CANCELLED"); throw cancelled }
                 catch (error: Exception) { repo.emit(id, "session_voice", "platform_failure", error.javaClass.simpleName, "UNSUPPORTED") }
                 finally { exports.automatically("session_voice_end", id, listOf(currentCoroutineContext().job)) }
-            }
+            }.also(::releaseMonitoringAfter)
         }
         return true
     }
@@ -487,7 +529,7 @@ class ProbeController internal constructor(
             catch (_: ActivityNotFoundException) { repo.emit(id, "intent", "no_handler", kind, "UNSUPPORTED") }
             catch (error: RuntimeException) { repo.emit(id, "intent", "launch_rejected", error.javaClass.simpleName, "FAILED") }
             finally { exports.automatically("action_end", id, listOf(currentCoroutineContext().job)) }
-        }
+        }.also(::releaseMonitoringAfter)
     }
     internal fun evaluateLockAction(kind: String): Decision {
         require(kind in setOf("read", "send"))
@@ -550,7 +592,8 @@ class ProbeController internal constructor(
             repo.emit(id, "call", "launch_requested_with_selected_account", "screenInteractive=${context.getSystemService(PowerManager::class.java).isInteractive}")
         } finally { speech.close(id); audio.stopSpeech(); audio.close() }
     }
-    fun interrupt(reason: String) {
+    /** Always closes the microphone and recognition; writes and exports a row only when a run was interrupted. */
+    fun interrupt(reason: String, record: Boolean = recordingAllowed()) {
         if (currentId == "T3" && reason in setOf("call_state", "audio_mode")) stopMicrophone(reason)
         val finishing = listOfNotNull(job, actionJob, ringingJob)
         finishing.forEach { it.cancel() }
@@ -560,20 +603,27 @@ class ProbeController internal constructor(
         val wasListening = speech.isListening
         recognitionInterruptors.toList().forEach { it() }
         speech.close(currentId); currentAudioSource?.close(); currentAudioSource = null; audio.stopSpeech(); audio.close()
+        releaseMonitoring()
+        if (!record) return
         repo.emit(currentId, "interruption", "client_close_requested_ms", "reason=$reason;wasListening=$wasListening;clientClosed=${!speech.isListening};elapsed=${SystemClock.elapsedRealtime() - start};physicalMicClosure=manual_validation_required")
         exports.automatically("interrupt:$reason", currentId, finishing)
     }
-    fun roleLost() { actionJob?.cancel(); phones.stopLegacy(); ringingArmed = false; ringingJob?.cancel(); interrupt("role_lost") }
-    fun stop(reason: String) {
+    fun roleLost() { val record = recordingAllowed(); actionJob?.cancel(); phones.stopLegacy(); ringingArmed = false; ringingJob?.cancel(); interrupt("role_lost", record) }
+    fun stop(reason: String, record: Boolean = true) {
+        disarmRunLimit()
         ProbeNotificationListener.current?.clearNotifications()
         job?.cancel(); ringingJob?.cancel(); actionJob?.cancel(); ringingArmed = false
         integrations.stop()
         phones.stop(); modeListener?.let(audio.manager::removeOnModeChangedListener); modeListener = null
         stopMicrophone(reason)
         dismissSession() // An explicit stop takes the session window down; a bare interrupt only detaches it.
-        interrupt(reason)
+        interrupt(reason, record)
     }
     companion object {
+        /** Longer than any single trial; T1b and T1c stay armed until a call comes, so they need an end. */
+        internal const val RUN_LIMIT_MS = 10 * 60_000L
+        private const val RUN_LIMIT_GRACE_MS = 1_000L
+        private const val CALL_END_GRACE_MS = 5_000L
         val sentences = listOf("The next turn is on your left.", "The timer is ready.", "Your note has been saved.", "The volume is now lower.", "There is an incoming call.", "The music is paused.", "You can speak now.", "The next exit is ahead.", "The reading has finished.", "This is the final test sentence.")
     }
 }

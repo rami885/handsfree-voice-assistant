@@ -33,7 +33,7 @@ class ProbeNotificationListener : NotificationListenerService() {
         if (sbn == null) return
         if (!relevant(sbn)) { notifications.remove(sbn.key); return }
         notifications[sbn.key] = sbn
-        controller.repo.emit(controller.currentId, "notification", "posted", "package=${sbn.packageName};keyHash=${hash(sbn.key)}")
+        if (controller.recordingAllowed()) controller.repo.emit(controller.currentId, "notification", "posted", "package=${sbn.packageName};keyHash=${hash(sbn.key)}")
     }
     override fun onNotificationRemoved(sbn: StatusBarNotification?) { if (sbn != null) notifications.remove(sbn.key) }
     override fun onListenerDisconnected() { notifications.clear(); current = null }

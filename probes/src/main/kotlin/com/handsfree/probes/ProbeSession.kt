@@ -145,11 +145,11 @@ class ProbeSession(private val serviceContext: Context) : VoiceInteractionSessio
         controller.repo.emit(id, "focus", "request_result", if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) "GRANTED" else "FAILED")
         scope.launch { delay(1_500); manager.abandonAudioFocusRequest(request); if (focus === request) focus = null }
     }
-    override fun onHide() { focusJob?.cancel(); focus?.let(serviceContext.getSystemService(AudioManager::class.java)::abandonAudioFocusRequest); focus = null; controller.sessionGone(this); if (controller.session === this) { controller.session = null; controller.interrupt("session_hidden") }; super.onHide() }
+    override fun onHide() { focusJob?.cancel(); focus?.let(serviceContext.getSystemService(AudioManager::class.java)::abandonAudioFocusRequest); focus = null; controller.sessionGone(this); if (controller.session === this) { controller.session = null; controller.interrupt("session_hidden", record = true) }; super.onHide() }
     override fun onDestroy() {
         focus?.let(serviceContext.getSystemService(AudioManager::class.java)::abandonAudioFocusRequest)
         controller.sessionGone(this)
-        if (controller.session === this) { controller.session = null; controller.interrupt("session_destroyed") }
+        if (controller.session === this) { controller.session = null; controller.interrupt("session_destroyed", record = true) }
         scope.cancel(); super.onDestroy()
     }
 }
