@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 class PhoneMonitor(private val context: Context, private val repo: ProbeRepository, private val interrupt: () -> Unit,
     private val stateChanged: (Int, Int?, Int) -> Unit = { _, _, _ -> },
+    private val recordingAllowed: () -> Boolean = { true },
 ) {
     val states = MutableStateFlow<Map<Int, Int?>>(emptyMap())
     private val subscriptions = context.getSystemService(SubscriptionManager::class.java)
@@ -33,6 +34,7 @@ class PhoneMonitor(private val context: Context, private val repo: ProbeReposito
         rebuild()
     }
     private fun rebuild() {
+        if (!subscribed) return // A subscription change queued before stop() must not re-register callbacks.
         unregister()
         if (context.checkSelfPermission(READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) { snapshotKnown = false; return }
         try {
@@ -44,12 +46,14 @@ class PhoneMonitor(private val context: Context, private val repo: ProbeReposito
                 val manager = context.getSystemService(TelephonyManager::class.java).createForSubscriptionId(info.subscriptionId)
                 val callback = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
                     override fun onCallStateChanged(state: Int) {
+                        val record = recordingAllowed() // Before interrupt(), which ends the run. May also stop monitoring.
+                        if (!subscribed) return // Queued before monitoring stopped.
                         val wasRinging = isRinging()
                         val previous = states.value[info.subscriptionId]
                         states.value = states.value + (info.subscriptionId to state)
                         stateChanged(info.subscriptionId, previous, state)
                         if (state == TelephonyManager.CALL_STATE_OFFHOOK || (wasRinging && !isRinging())) interrupt()
-                        repo.emit(experiment, "phone", "state", "subscription=${info.subscriptionId};state=$state")
+                        if (record) repo.emit(experiment, "phone", "state", "subscription=${info.subscriptionId};state=$state")
                     }
                 }
                 manager.registerTelephonyCallback(context.mainExecutor, callback)
@@ -68,6 +72,7 @@ class PhoneMonitor(private val context: Context, private val repo: ProbeReposito
         val listener = object : PhoneStateListener() {
             override fun onCallStateChanged(state: Int, phoneNumber: String?) {
                 if (!context.getSystemService(RoleManager::class.java).isRoleHeld(RoleManager.ROLE_ASSISTANT)) { stopLegacy(); return }
+                if (!recordingAllowed() || !subscribed) return
                 repo.emit("T1c", "legacy", "number_present", "subscription=$subscriptionId;state=$state;present=${!phoneNumber.isNullOrBlank()}")
             }
         }
